@@ -1,41 +1,41 @@
 #!/usr/bin/env bash
-# edge-tvf — browse through a remote host via an SSH SOCKS5 tunnel in a dedicated Edge profile.
+# ssh-socks-edge — browse through a remote host via an SSH SOCKS5 tunnel in a dedicated Edge profile.
 set -euo pipefail
 
 # Optional untracked config for machine-local defaults. Use the ${VAR:-default}
 # form inside it so real environment variables still take precedence.
-CONFIG_FILE="${TVF_CONFIG:-$HOME/.config/edge-tvf/config}"
+CONFIG_FILE="${SSH_SOCKS_CONFIG:-$HOME/.config/ssh-socks-edge/config}"
 if [ -f "$CONFIG_FILE" ]; then
   # shellcheck source=/dev/null
   . "$CONFIG_FILE"
 fi
 
-SSH_HOST="${TVF_SSH_HOST:-}"
-SOCKS_PORT="${TVF_SOCKS_PORT:-1080}"
-PROFILE_DIR="${TVF_EDGE_PROFILE:-$HOME/.local/share/edge-tvf}"
-EDGE_BIN="${TVF_EDGE_BIN:-/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge}"
-TUNNEL_WAIT_SECONDS="${TVF_TUNNEL_WAIT:-5}"
+SSH_HOST="${SSH_SOCKS_HOST:-}"
+SOCKS_PORT="${SSH_SOCKS_PORT:-1080}"
+PROFILE_DIR="${SSH_SOCKS_EDGE_PROFILE:-$HOME/.local/share/ssh-socks-edge}"
+EDGE_BIN="${SSH_SOCKS_EDGE_BIN:-/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge}"
+TUNNEL_WAIT_SECONDS="${SSH_SOCKS_TUNNEL_WAIT:-5}"
 
 usage() {
   cat <<'EOF'
 Usage:
-  edge-tvf [url ...]   Ensure the SSH SOCKS5 tunnel, then launch the tunneled Edge profile
-  edge-tvf --stop      Stop the SSH tunnel
-  edge-tvf --status    Report tunnel state and the observed exit IP
-  edge-tvf --help      Show this message
+  ssh-socks-edge [url ...]   Ensure the SSH SOCKS5 tunnel, then launch the tunneled Edge profile
+  ssh-socks-edge --stop      Stop the SSH tunnel
+  ssh-socks-edge --status    Report tunnel state and the observed exit IP
+  ssh-socks-edge --help      Show this message
 
 Environment overrides:
-  TVF_SSH_HOST      (required: the ssh host or alias to tunnel through)
-  TVF_CONFIG        (default: ~/.config/edge-tvf/config)
-  TVF_SOCKS_PORT    (default: 1080)
-  TVF_EDGE_PROFILE  (default: ~/.local/share/edge-tvf)
-  TVF_EDGE_BIN      (default: /Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge)
-  TVF_TUNNEL_WAIT   (default: 5)
+  SSH_SOCKS_HOST      (required: the ssh host or alias to tunnel through)
+  SSH_SOCKS_CONFIG        (default: ~/.config/ssh-socks-edge/config)
+  SSH_SOCKS_PORT    (default: 1080)
+  SSH_SOCKS_EDGE_PROFILE  (default: ~/.local/share/ssh-socks-edge)
+  SSH_SOCKS_EDGE_BIN      (default: /Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge)
+  SSH_SOCKS_TUNNEL_WAIT   (default: 5)
 EOF
 }
 
 die() {
-  printf 'edge-tvf: %s\n' "$1" >&2
+  printf 'ssh-socks-edge: %s\n' "$1" >&2
   exit "${2:-1}"
 }
 
@@ -73,7 +73,7 @@ cmd_stop() {
 
 ensure_tunnel() {
   [ -n "$SSH_HOST" ] ||
-    die "no SSH host configured. Set TVF_SSH_HOST, or put TVF_SSH_HOST=\"\${TVF_SSH_HOST:-your-host}\" in $CONFIG_FILE"
+    die "no SSH host configured. Set SSH_SOCKS_HOST, or put SSH_SOCKS_HOST=\"\${SSH_SOCKS_HOST:-your-host}\" in $CONFIG_FILE"
 
   if [ -n "$(tunnel_pid)" ]; then
     return 0

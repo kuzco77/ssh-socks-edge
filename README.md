@@ -1,8 +1,8 @@
-# edge-tvf
+# ssh-socks-edge
 
 Browse as if you were sitting at a remote machine, without a screen-sharing session.
 
-`edge-tvf` opens an SSH dynamic port forward (a local SOCKS5 proxy) to any host you
+`ssh-socks-edge` opens an SSH dynamic port forward (a local SOCKS5 proxy) to any host you
 can already `ssh` into, and launches a dedicated Microsoft Edge profile that routes
 its traffic and DNS through it. Your normal Edge profile is untouched and can run at
 the same time.
@@ -11,37 +11,37 @@ macOS. Requires `ssh`, `lsof`, and `curl`.
 
 ## Install
 
-    git clone <this-repo> ~/src/edge-tvf
-    ln -sf ~/src/edge-tvf/bin/edge-tvf ~/.local/bin/edge-tvf
+    git clone <this-repo> ~/src/ssh-socks-edge
+    ln -sf ~/src/ssh-socks-edge/bin/ssh-socks-edge ~/.local/bin/ssh-socks-edge
 
 Then set the host you want to tunnel through, either per-invocation:
 
-    TVF_SSH_HOST=my-remote-host edge-tvf
+    SSH_SOCKS_HOST=my-remote-host ssh-socks-edge
 
 or once, in an untracked local config:
 
-    mkdir -p ~/.config/edge-tvf
-    printf 'TVF_SSH_HOST="${TVF_SSH_HOST:-my-remote-host}"\n' > ~/.config/edge-tvf/config
+    mkdir -p ~/.config/ssh-socks-edge
+    printf 'SSH_SOCKS_HOST="${SSH_SOCKS_HOST:-my-remote-host}"\n' > ~/.config/ssh-socks-edge/config
 
 Use the `${VAR:-default}` form in the config so environment variables still win.
 
 ## Usage
 
-    edge-tvf [url ...]   Ensure the tunnel, then launch the tunneled Edge profile
-    edge-tvf --status    Report tunnel state and the observed exit IP
-    edge-tvf --stop      Stop the tunnel
-    edge-tvf --help      Show usage
+    ssh-socks-edge [url ...]   Ensure the tunnel, then launch the tunneled Edge profile
+    ssh-socks-edge --status    Report tunnel state and the observed exit IP
+    ssh-socks-edge --stop      Stop the tunnel
+    ssh-socks-edge --help      Show usage
 
 ## Configuration
 
 | Variable | Default |
 | --- | --- |
-| `TVF_SSH_HOST` | *required* — ssh host or alias to tunnel through |
-| `TVF_CONFIG` | `~/.config/edge-tvf/config` |
-| `TVF_SOCKS_PORT` | `1080` |
-| `TVF_EDGE_PROFILE` | `~/.local/share/edge-tvf` |
-| `TVF_EDGE_BIN` | `/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge` |
-| `TVF_TUNNEL_WAIT` | `5` |
+| `SSH_SOCKS_HOST` | *required* — ssh host or alias to tunnel through |
+| `SSH_SOCKS_CONFIG` | `~/.config/ssh-socks-edge/config` |
+| `SSH_SOCKS_PORT` | `1080` |
+| `SSH_SOCKS_EDGE_PROFILE` | `~/.local/share/ssh-socks-edge` |
+| `SSH_SOCKS_EDGE_BIN` | `/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge` |
+| `SSH_SOCKS_TUNNEL_WAIT` | `5` |
 
 ## Notes and limitations
 
