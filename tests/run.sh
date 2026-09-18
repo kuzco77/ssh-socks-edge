@@ -1,0 +1,232 @@
+#!/usr/bin/env bash
+# Self-contained test harness for edge-tvf. No network, no real ssh, no real browser.
+set -uo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+EDGE_TVF="$REPO_DIR/bin/edge-tvf"
+TMP_ROOT="$(mktemp -d)"
+STUB_DIR="$TMP_ROOT/stubs"
+TEST_PORT="${TVF_TEST_PORT:-14080}"
+FAILURES=0
+
+mkdir -p "$STUB_DIR"
+
+# Never read the machine's real config, and never depend on its real host.
+export TVF_CONFIG="$TMP_ROOT/no-such-config"
+export TVF_SSH_HOST="stub-host"
+
+cleanup() {
+  local pid
+  pid="$(lsof -nP -iTCP@127.0.0.1:"$TEST_PORT" -sTCP:LISTEN -t 2>/dev/null | head -n 1)"
+  if [ -n "$pid" ]; then
+    kill "$pid" 2>/dev/null || true
+  fi
+  rm -rf "$TMP_ROOT"
+}
+trap cleanup EXIT
+
+pass() {
+  printf '  ok   %s\n' "$1"
+}
+
+fail() {
+  printf '  FAIL %s\n' "$1" >&2
+  printf '       %s\n' "$2" >&2
+  FAILURES=$((FAILURES + 1))
+}
+
+assert_contains() {
+  local haystack="$1" needle="$2" label="$3"
+  case "$haystack" in
+    *"$needle"*) pass "$label" ;;
+    *) fail "$label" "expected to contain: $needle | got: $haystack" ;;
+  esac
+}
+
+assert_not_contains() {
+  local haystack="$1" needle="$2" label="$3"
+  case "$haystack" in
+    *"$needle"*) fail "$label" "expected NOT to contain: $needle | got: $haystack" ;;
+    *) pass "$label" ;;
+  esac
+}
+
+assert_status() {
+  local expected="$1" actual="$2" label="$3"
+  if [ "$expected" = "$actual" ]; then
+    pass "$label"
+  else
+    fail "$label" "expected exit $expected, got $actual"
+  fi
+}
+
+printf 'test: usage and argument parsing\n'
+
+out="$("$EDGE_TVF" --help 2>&1)"
+status=$?
+assert_status 0 "$status" "--help exits 0"
+assert_contains "$out" "Usage:" "--help prints usage"
+
+out="$("$EDGE_TVF" --bogus 2>&1)"
+status=$?
+assert_status 2 "$status" "unknown option exits 2"
+assert_contains "$out" "unknown option: --bogus" "unknown option names the flag"
+
+printf 'test: status reporting\n'
+
+out="$(TVF_SOCKS_PORT="$TEST_PORT" "$EDGE_TVF" --status 2>&1)"
+status=$?
+assert_status 0 "$status" "--status exits 0 when tunnel is down"
+assert_contains "$out" "not running" "--status reports a down tunnel"
+assert_contains "$out" "$TEST_PORT" "--status names the port"
+
+printf 'test: tunnel startup\n'
+
+cat >"$STUB_DIR/ssh" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" > "$TMP_ROOT/ssh-args"
+if [ "\${STUB_SSH_FAIL:-0}" = "1" ]; then
+  printf 'ssh: connect to host stub port 22: Connection refused\n' >&2
+  exit 255
+fi
+nc -l 127.0.0.1 $TEST_PORT >/dev/null 2>&1 &
+exit 0
+STUB
+chmod +x "$STUB_DIR/ssh"
+
+export PATH="$STUB_DIR:$PATH"
+
+# cold start: ssh is invoked with the exact dynamic-forward flags
+rm -f "$TMP_ROOT/ssh-args"
+out="$(TVF_SOCKS_PORT="$TEST_PORT" TVF_EDGE_BIN=/usr/bin/true TVF_EDGE_PROFILE="$TMP_ROOT/profile-tunnel" "$EDGE_TVF" 2>&1)"
+status=$?
+assert_status 0 "$status" "cold start exits 0"
+ssh_args="$(cat "$TMP_ROOT/ssh-args" 2>/dev/null || printf '')"
+assert_contains "$ssh_args" "-f -N -D 127.0.0.1:$TEST_PORT" "ssh uses loopback dynamic forward"
+
+# idempotency: tunnel already up, ssh must not be invoked again
+rm -f "$TMP_ROOT/ssh-args"
+TVF_SOCKS_PORT="$TEST_PORT" TVF_EDGE_BIN=/usr/bin/true TVF_EDGE_PROFILE="$TMP_ROOT/profile-tunnel" "$EDGE_TVF" >/dev/null 2>&1
+if [ -f "$TMP_ROOT/ssh-args" ]; then
+  fail "existing tunnel is reused" "ssh was invoked despite a live listener"
+else
+  pass "existing tunnel is reused"
+fi
+
+# teardown the stub listener before testing the failure path
+stub_pid="$(lsof -nP -iTCP@127.0.0.1:"$TEST_PORT" -sTCP:LISTEN -t 2>/dev/null | head -n 1)"
+[ -n "$stub_pid" ] && kill "$stub_pid" 2>/dev/null
+sleep 1
+
+# ssh failure must be loud and must not launch a browser
+out="$(STUB_SSH_FAIL=1 TVF_SOCKS_PORT="$TEST_PORT" TVF_EDGE_BIN=/usr/bin/true TVF_EDGE_PROFILE="$TMP_ROOT/profile-tunnel" "$EDGE_TVF" 2>&1)"
+status=$?
+if [ "$status" -ne 0 ]; then
+  pass "ssh failure exits non-zero"
+else
+  fail "ssh failure exits non-zero" "expected non-zero exit, got 0"
+fi
+assert_contains "$out" "ssh failed to open the tunnel" "ssh failure is reported"
+
+printf 'test: browser launch\n'
+
+cat >"$STUB_DIR/edge-stub" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" > "$TMP_ROOT/edge-args"
+exit 0
+STUB
+chmod +x "$STUB_DIR/edge-stub"
+
+test_profile="$TMP_ROOT/profile"
+rm -f "$TMP_ROOT/edge-args"
+TVF_SOCKS_PORT="$TEST_PORT" \
+  TVF_EDGE_BIN="$STUB_DIR/edge-stub" \
+  TVF_EDGE_PROFILE="$test_profile" \
+  "$EDGE_TVF" https://example.com >/dev/null 2>&1
+
+# the browser is backgrounded, so give the stub a moment to write its argv
+sleep 1
+edge_args="$(cat "$TMP_ROOT/edge-args" 2>/dev/null || printf '')"
+
+assert_contains "$edge_args" "--user-data-dir=$test_profile" "edge uses the dedicated profile"
+assert_contains "$edge_args" "--proxy-server=socks5://127.0.0.1:$TEST_PORT" "edge points at the SOCKS5 proxy"
+assert_contains "$edge_args" "--proxy-bypass-list=<-loopback>" "edge routes loopback through the tunnel"
+assert_contains "$edge_args" "https://example.com" "edge receives forwarded URLs"
+assert_not_contains "$edge_args" "socks4" "edge does not fall back to socks4"
+
+if [ -d "$test_profile" ]; then
+  pass "profile directory is created"
+else
+  fail "profile directory is created" "missing: $test_profile"
+fi
+
+out="$(TVF_SOCKS_PORT="$TEST_PORT" TVF_EDGE_BIN="$TMP_ROOT/no-such-edge" "$EDGE_TVF" 2>&1)"
+status=$?
+if [ "$status" -ne 0 ]; then
+  pass "missing Edge binary exits non-zero"
+else
+  fail "missing Edge binary exits non-zero" "expected non-zero exit, got 0"
+fi
+assert_contains "$out" "$TMP_ROOT/no-such-edge" "missing Edge binary names the path"
+
+printf 'test: stopping the tunnel\n'
+
+# earlier blocks may have left a stub listener alive; clear it first
+leftover_pid="$(lsof -nP -iTCP@127.0.0.1:"$TEST_PORT" -sTCP:LISTEN -t 2>/dev/null | head -n 1)"
+[ -n "$leftover_pid" ] && kill "$leftover_pid" 2>/dev/null
+sleep 1
+
+# no tunnel running: --stop is a successful no-op
+out="$(TVF_SOCKS_PORT="$TEST_PORT" "$EDGE_TVF" --stop 2>&1)"
+status=$?
+assert_status 0 "$status" "--stop with no tunnel exits 0"
+assert_contains "$out" "not running" "--stop with no tunnel says so"
+
+# bring a stub listener up, then stop it
+nc -l 127.0.0.1 "$TEST_PORT" >/dev/null 2>&1 &
+sleep 1
+out="$(TVF_SOCKS_PORT="$TEST_PORT" "$EDGE_TVF" --stop 2>&1)"
+status=$?
+assert_status 0 "$status" "--stop with a live tunnel exits 0"
+assert_contains "$out" "stopped" "--stop reports termination"
+sleep 1
+
+out="$(TVF_SOCKS_PORT="$TEST_PORT" "$EDGE_TVF" --status 2>&1)"
+assert_contains "$out" "not running" "--status confirms the tunnel is gone"
+
+printf 'test: host configuration\n'
+
+# no host anywhere: refuse before touching ssh
+rm -f "$TMP_ROOT/ssh-args"
+out="$(env -u TVF_SSH_HOST TVF_SOCKS_PORT="$TEST_PORT" TVF_EDGE_BIN=/usr/bin/true \
+  TVF_EDGE_PROFILE="$TMP_ROOT/profile-tunnel" "$EDGE_TVF" 2>&1)"
+status=$?
+if [ "$status" -ne 0 ]; then
+  pass "missing host exits non-zero"
+else
+  fail "missing host exits non-zero" "expected non-zero exit, got 0"
+fi
+assert_contains "$out" "TVF_SSH_HOST" "missing host names the variable to set"
+if [ -f "$TMP_ROOT/ssh-args" ]; then
+  fail "missing host never invokes ssh" "ssh was invoked with no host configured"
+else
+  pass "missing host never invokes ssh"
+fi
+
+# a config file supplies the host when the environment does not
+config_file="$TMP_ROOT/config"
+cat >"$config_file" <<'CONFIG'
+TVF_SSH_HOST="${TVF_SSH_HOST:-config-host}"
+CONFIG
+rm -f "$TMP_ROOT/ssh-args"
+env -u TVF_SSH_HOST TVF_CONFIG="$config_file" TVF_SOCKS_PORT="$TEST_PORT" \
+  TVF_EDGE_BIN=/usr/bin/true TVF_EDGE_PROFILE="$TMP_ROOT/profile-tunnel" \
+  "$EDGE_TVF" >/dev/null 2>&1
+ssh_args="$(cat "$TMP_ROOT/ssh-args" 2>/dev/null || printf '')"
+assert_contains "$ssh_args" "config-host" "config file supplies the host"
+
+if [ "$FAILURES" -gt 0 ]; then
+  printf '\n%s test(s) failed\n' "$FAILURES" >&2
+  exit 1
+fi
+printf '\nall tests passed\n'

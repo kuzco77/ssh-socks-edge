@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# edge-tvf — browse through a remote host via an SSH SOCKS5 tunnel in a dedicated Edge profile.
+set -euo pipefail
+
+# Optional untracked config for machine-local defaults. Use the ${VAR:-default}
+# form inside it so real environment variables still take precedence.
+CONFIG_FILE="${TVF_CONFIG:-$HOME/.config/edge-tvf/config}"
+if [ -f "$CONFIG_FILE" ]; then
+  # shellcheck source=/dev/null
+  . "$CONFIG_FILE"
+fi
+
+SSH_HOST="${TVF_SSH_HOST:-}"
+SOCKS_PORT="${TVF_SOCKS_PORT:-1080}"
+PROFILE_DIR="${TVF_EDGE_PROFILE:-$HOME/.local/share/edge-tvf}"
+EDGE_BIN="${TVF_EDGE_BIN:-/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge}"
+TUNNEL_WAIT_SECONDS="${TVF_TUNNEL_WAIT:-5}"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  edge-tvf [url ...]   Ensure the SSH SOCKS5 tunnel, then launch the tunneled Edge profile
+  edge-tvf --stop      Stop the SSH tunnel
+  edge-tvf --status    Report tunnel state and the observed exit IP
+  edge-tvf --help      Show this message
+
+Environment overrides:
+  TVF_SSH_HOST      (required: the ssh host or alias to tunnel through)
+  TVF_CONFIG        (default: ~/.config/edge-tvf/config)
+  TVF_SOCKS_PORT    (default: 1080)
+  TVF_EDGE_PROFILE  (default: ~/.local/share/edge-tvf)
+  TVF_EDGE_BIN      (default: /Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge)
+  TVF_TUNNEL_WAIT   (default: 5)
+EOF
+}
+
+die() {
+  printf 'edge-tvf: %s\n' "$1" >&2
+  exit "${2:-1}"
+}
+
+tunnel_pid() {
+  # lsof exits non-zero when nothing matches; with pipefail that would trip set -e.
+  lsof -nP -iTCP@127.0.0.1:"$SOCKS_PORT" -sTCP:LISTEN -t 2>/dev/null | head -n 1 || true
+}
+
+exit_ip() {
+  curl --silent --show-error --max-time 10 \
+    --socks5-hostname "127.0.0.1:$SOCKS_PORT" https://ifconfig.me 2>&1
+}
+
+cmd_status() {
+  local pid
+  pid="$(tunnel_pid)"
+  if [ -z "$pid" ]; then
+    printf 'tunnel: not running (127.0.0.1:%s)\n' "$SOCKS_PORT"
+    return 0
+  fi
+  printf 'tunnel: running (pid %s, 127.0.0.1:%s -> %s)\n' "$pid" "$SOCKS_PORT" "$SSH_HOST"
+  printf 'exit ip: %s\n' "$(exit_ip)"
+}
+
+cmd_stop() {
+  local pid
+  pid="$(tunnel_pid)"
+  if [ -z "$pid" ]; then
+    printf 'tunnel: not running (127.0.0.1:%s)\n' "$SOCKS_PORT"
+    return 0
+  fi
+  kill "$pid"
+  printf 'tunnel: stopped (pid %s)\n' "$pid"
+}
+
+ensure_tunnel() {
+  [ -n "$SSH_HOST" ] ||
+    die "no SSH host configured. Set TVF_SSH_HOST, or put TVF_SSH_HOST=\"\${TVF_SSH_HOST:-your-host}\" in $CONFIG_FILE"
+
+  if [ -n "$(tunnel_pid)" ]; then
+    return 0
+  fi
+
+  ssh -f -N -D "127.0.0.1:$SOCKS_PORT" "$SSH_HOST" ||
+    die "ssh failed to open the tunnel to $SSH_HOST"
+
+  local waited=0
+  while [ "$waited" -lt "$TUNNEL_WAIT_SECONDS" ]; do
+    if [ -n "$(tunnel_pid)" ]; then
+      return 0
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+
+  die "tunnel did not start listening on 127.0.0.1:$SOCKS_PORT within ${TUNNEL_WAIT_SECONDS}s"
+}
+
+launch_edge() {
+  [ -x "$EDGE_BIN" ] || die "Edge binary not found or not executable: $EDGE_BIN"
+  mkdir -p "$PROFILE_DIR"
+  "$EDGE_BIN" \
+    --user-data-dir="$PROFILE_DIR" \
+    --proxy-server="socks5://127.0.0.1:$SOCKS_PORT" \
+    --proxy-bypass-list="<-loopback>" \
+    --no-first-run \
+    --no-default-browser-check \
+    "$@" >/dev/null 2>&1 &
+  printf 'edge: launched tunneled profile (%s)\n' "$PROFILE_DIR"
+}
+
+main() {
+  case "${1:-}" in
+    --help | -h)
+      usage
+      return 0
+      ;;
+    --status)
+      cmd_status
+      return 0
+      ;;
+    --stop)
+      cmd_stop
+      return 0
+      ;;
+    -*)
+      usage >&2
+      die "unknown option: $1" 2
+      ;;
+  esac
+  ensure_tunnel
+  launch_edge "$@"
+}
+
+main "$@"
