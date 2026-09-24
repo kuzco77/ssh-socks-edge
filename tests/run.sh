@@ -169,6 +169,71 @@ else
 fi
 assert_contains "$out" "$TMP_ROOT/no-such-edge" "missing Edge binary names the path"
 
+printf 'test: menu bar CLI surface\n'
+
+# exit_ip is the only caller of curl, so stubbing it keeps the suite offline.
+cat >"$STUB_DIR/curl" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" > "$TMP_ROOT/curl-args"
+printf '203.0.113.7\n'
+exit 0
+STUB
+chmod +x "$STUB_DIR/curl"
+
+# start from a known-down tunnel
+leftover_pid="$(lsof -nP -iTCP@127.0.0.1:"$TEST_PORT" -sTCP:LISTEN -t 2>/dev/null | head -n 1)"
+[ -n "$leftover_pid" ] && kill "$leftover_pid" 2>/dev/null
+sleep 1
+
+rm -f "$TMP_ROOT/curl-args"
+out="$(SSH_SOCKS_PORT="$TEST_PORT" "$SCRIPT" --state 2>&1)"
+status=$?
+assert_status 0 "$status" "--state exits 0 when the tunnel is down"
+assert_contains "$out" "state=down" "--state reports a down tunnel"
+assert_contains "$out" "port=$TEST_PORT" "--state reports the port"
+assert_contains "$out" "host=stub-host" "--state reports the host"
+if [ -f "$TMP_ROOT/curl-args" ]; then
+  fail "--state makes no network call" "curl was invoked"
+else
+  pass "--state makes no network call"
+fi
+
+out="$(SSH_SOCKS_PORT="$TEST_PORT" "$SCRIPT" --ip 2>&1)"
+status=$?
+if [ "$status" -ne 0 ]; then
+  pass "--ip with no tunnel exits non-zero"
+else
+  fail "--ip with no tunnel exits non-zero" "expected non-zero exit, got 0"
+fi
+assert_contains "$out" "not running" "--ip with no tunnel says so"
+
+rm -f "$TMP_ROOT/ssh-args" "$TMP_ROOT/edge-args"
+out="$(SSH_SOCKS_PORT="$TEST_PORT" SSH_SOCKS_EDGE_BIN="$STUB_DIR/edge-stub" \
+  SSH_SOCKS_EDGE_PROFILE="$TMP_ROOT/profile-start" "$SCRIPT" --start 2>&1)"
+status=$?
+assert_status 0 "$status" "--start exits 0"
+assert_contains "$out" "running" "--start reports a live tunnel"
+ssh_args="$(cat "$TMP_ROOT/ssh-args" 2>/dev/null || printf '')"
+assert_contains "$ssh_args" "-f -N -D 127.0.0.1:$TEST_PORT" "--start opens the dynamic forward"
+sleep 1
+if [ -f "$TMP_ROOT/edge-args" ]; then
+  fail "--start never launches the browser" "the Edge stub was invoked"
+else
+  pass "--start never launches the browser"
+fi
+
+out="$(SSH_SOCKS_PORT="$TEST_PORT" "$SCRIPT" --state 2>&1)"
+assert_contains "$out" "state=up" "--state reports a live tunnel"
+assert_contains "$out" "pid=" "--state reports the tunnel pid"
+
+rm -f "$TMP_ROOT/curl-args"
+out="$(SSH_SOCKS_PORT="$TEST_PORT" "$SCRIPT" --ip 2>&1)"
+status=$?
+assert_status 0 "$status" "--ip exits 0 with a live tunnel"
+assert_contains "$out" "203.0.113.7" "--ip prints the observed address"
+curl_args="$(cat "$TMP_ROOT/curl-args" 2>/dev/null || printf '')"
+assert_contains "$curl_args" "--socks5-hostname 127.0.0.1:$TEST_PORT" "--ip measures through the tunnel"
+
 printf 'test: stopping the tunnel\n'
 
 # earlier blocks may have left a stub listener alive; clear it first
