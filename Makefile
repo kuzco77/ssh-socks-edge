@@ -15,7 +15,7 @@ $(CONTENTS)/MacOS/$(EXECUTABLE): menubar/main.swift menubar/Info.plist bin/ssh-s
 	cp menubar/Info.plist $(CONTENTS)/Info.plist
 	cp bin/ssh-socks-edge $(CONTENTS)/Resources/ssh-socks-edge
 	chmod +x $(CONTENTS)/Resources/ssh-socks-edge
-	swiftc -O -framework AppKit -o $@ menubar/main.swift
+	swiftc -O -framework AppKit -framework ServiceManagement -o $@ menubar/main.swift
 	codesign --force --sign - $(BUNDLE)
 
 install: app

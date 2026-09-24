@@ -2,6 +2,7 @@
 // action shells out to the bin/ssh-socks-edge CLI, which stays the single place
 // where the tunnel and the Edge profile are defined.
 import AppKit
+import ServiceManagement
 
 // A GUI process inherits a minimal PATH from LaunchServices, and a user's shell
 // profile never runs. Spell the search path out so ssh, lsof and curl resolve.
@@ -127,6 +128,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let toggleItem = NSMenuItem(title: "Start Tunnel", action: #selector(toggleTunnel), keyEquivalent: "t")
     private let edgeItem = NSMenuItem(title: "Open Tunneled Edge", action: #selector(openEdge), keyEquivalent: "e")
     private let exitIPItem = NSMenuItem(title: "Show Exit IP", action: #selector(showExitIP), keyEquivalent: "i")
+    private let loginItem = NSMenuItem(title: "Open at Login", action: #selector(toggleOpenAtLogin), keyEquivalent: "")
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -134,11 +136,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let menu = NSMenu()
         menu.delegate = self
         statusLine.isEnabled = false
-        for item in [statusLine, toggleItem, edgeItem, exitIPItem] {
+        for item in [statusLine, toggleItem, edgeItem, exitIPItem, loginItem] {
             item.target = self
             menu.addItem(item)
         }
         menu.insertItem(NSMenuItem.separator(), at: 1)
+        menu.insertItem(NSMenuItem.separator(), at: menu.index(of: loginItem))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         statusItem.menu = menu
@@ -182,6 +185,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toggleItem.isEnabled = !isBusy
         edgeItem.isEnabled = !isBusy
         exitIPItem.isEnabled = state.isRunning && !isBusy
+        loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+    }
+
+    @objc private func toggleOpenAtLogin() {
+        let service = SMAppService.mainApp
+        do {
+            if service.status == .enabled {
+                try service.unregister()
+            } else {
+                try service.register()
+            }
+        } catch {
+            // The usual cause is a bundle macOS will not register: still in
+            // build/, on a different volume, or quarantined after a download.
+            report(
+                title: "Could not change the login item",
+                message: "\(error.localizedDescription)\n\nInstall the app with 'make install' and try again."
+            )
+        }
+        render()
     }
 
     /// Serializes user actions so a slow `ssh` handshake cannot overlap a stop.
