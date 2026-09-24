@@ -7,24 +7,56 @@ can already `ssh` into, and launches a dedicated Microsoft Edge profile that rou
 its traffic and DNS through it. Your normal Edge profile is untouched and can run at
 the same time.
 
-macOS. Requires `ssh`, `lsof`, and `curl`. The optional menu bar app needs the Xcode
-command line tools for `swiftc`.
+macOS 13 or later. `ssh`, `lsof`, and `curl` ship with the system. The optional menu
+bar app is built from source, so it also needs the Xcode command line tools.
+
+Before you start, make sure `ssh my-remote-host` already works from a terminal,
+including the host key prompt. The rest of this tool assumes that.
 
 ## Install
 
-    git clone <this-repo> ~/src/ssh-socks-edge
+    git clone https://github.com/kuzco77/ssh-socks-edge.git ~/src/ssh-socks-edge
+    mkdir -p ~/.local/bin
     ln -sf ~/src/ssh-socks-edge/bin/ssh-socks-edge ~/.local/bin/ssh-socks-edge
 
-Then set the host you want to tunnel through, either per-invocation:
+If `ssh-socks-edge` is not found afterwards, `~/.local/bin` is not on your `PATH`:
 
-    SSH_SOCKS_HOST=my-remote-host ssh-socks-edge
+    echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && exec zsh
 
-or once, in an untracked local config:
+Then name the host you want to tunnel through. Replace `my-remote-host` with your own
+ssh host or `~/.ssh/config` alias:
 
     mkdir -p ~/.config/ssh-socks-edge
     printf 'SSH_SOCKS_HOST="${SSH_SOCKS_HOST:-my-remote-host}"\n' > ~/.config/ssh-socks-edge/config
 
-Use the `${VAR:-default}` form in the config so environment variables still win.
+That file is yours alone and is never committed. Use the `${VAR:-default}` form so an
+environment variable can still override it for a one-off host:
+
+    SSH_SOCKS_HOST=another-host ssh-socks-edge
+
+Check it works:
+
+    ssh-socks-edge --start
+    ssh-socks-edge --ip        # should print the remote host's public IP, not yours
+    ssh-socks-edge --stop
+
+### Menu bar app
+
+    xcode-select --install     # only if 'swiftc' is missing
+    cd ~/src/ssh-socks-edge
+    make install
+
+`make install` builds the app, copies it to `~/Applications`, and launches it. Its icon
+is a globe, crossed out while the tunnel is down. Use **Open at Login** in its menu if
+you want it back after a restart.
+
+If you run a menu bar manager such as Ice or Thaw, new items start in its hidden
+section. Move `SSH SOCKS Edge` to the visible section in that app's layout settings, or
+hold ⌘ and drag the icon along the menu bar.
+
+Build the app yourself rather than passing a built `.app` around. The bundle is only
+ad-hoc signed, so a copy that arrives over Slack or a download carries a quarantine flag
+and macOS refuses to open it.
 
 ## Usage
 
@@ -47,11 +79,17 @@ cheap enough to poll and it never reaches the network:
 ## Menu bar app
 
 A small menu bar agent wraps the same CLI. It shows tunnel state as its icon, toggles
-the tunnel, opens the tunneled Edge profile, and reports the exit IP on request.
+the tunnel, opens the tunneled Edge profile, reports the exit IP on request, and can
+register itself as a login item.
 
     make install     # build and install to ~/Applications, then launch it
     make run         # build and launch from build/ without installing
     make uninstall   # quit and remove the installed copy
+
+**Open at Login** uses `SMAppService`, so the app appears under System Settings →
+General → Login Items and can be turned off from there too. Registration only works
+from a stable location: turn it on after `make install`, not on a `make run` build.
+Logging in starts the app, not the tunnel — the tunnel stays a deliberate action.
 
 The app carries no tunnel logic. Every action shells out to `ssh-socks-edge`, resolved
 in this order:
@@ -93,5 +131,9 @@ connect once from a terminal first so the host key is known.
 
     ./tests/run.sh
 
-The suite stubs `ssh` and the Edge binary, so it needs no network and never
+The suite stubs `ssh`, `curl`, and the Edge binary, so it needs no network and never
 contacts a real host. It also ignores your local config.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
