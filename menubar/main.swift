@@ -2,7 +2,6 @@
 // action shells out to the bin/ssh-socks-edge CLI, which stays the single place
 // where the tunnel and the Edge profile are defined.
 import AppKit
-import ServiceManagement
 
 // A GUI process inherits a minimal PATH from LaunchServices, and a user's shell
 // profile never runs. Spell the search path out so ssh, lsof and curl resolve.
@@ -88,6 +87,8 @@ struct TunnelState {
     var isRunning = false
     var port = ""
     var host = ""
+    var autoReconnect = false
+    var keepRunning = false
 
     /// Parses the `key=value` lines emitted by `ssh-socks-edge --state`.
     static func parse(_ output: String) -> TunnelState {
@@ -100,6 +101,8 @@ struct TunnelState {
             case "state": state.isRunning = value == "up"
             case "port": state.port = value
             case "host": state.host = value
+            case "auto": state.autoReconnect = value == "on"
+            case "keep": state.keepRunning = value == "on"
             default: break
             }
         }
@@ -128,20 +131,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let toggleItem = NSMenuItem(title: "Start Tunnel", action: #selector(toggleTunnel), keyEquivalent: "t")
     private let edgeItem = NSMenuItem(title: "Open Tunneled Edge", action: #selector(openEdge), keyEquivalent: "e")
     private let exitIPItem = NSMenuItem(title: "Show Exit IP", action: #selector(showExitIP), keyEquivalent: "i")
-    private let loginItem = NSMenuItem(title: "Open at Login", action: #selector(toggleOpenAtLogin), keyEquivalent: "")
+    private let autoItem = NSMenuItem(title: "Auto-Reconnect Tunnel", action: #selector(toggleAutoReconnect), keyEquivalent: "")
+    private let keepItem = NSMenuItem(title: "Keep Running", action: #selector(toggleKeepRunning), keyEquivalent: "")
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        retireOtherInstances()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
 
         let menu = NSMenu()
         menu.delegate = self
         statusLine.isEnabled = false
-        for item in [statusLine, toggleItem, edgeItem, exitIPItem, loginItem] {
+        for item in [statusLine, toggleItem, edgeItem, exitIPItem, autoItem, keepItem] {
             item.target = self
             menu.addItem(item)
         }
         menu.insertItem(NSMenuItem.separator(), at: 1)
-        menu.insertItem(NSMenuItem.separator(), at: menu.index(of: loginItem))
+        menu.insertItem(NSMenuItem.separator(), at: menu.index(of: autoItem))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         statusItem.menu = menu
@@ -151,6 +156,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Cheap poll: --state only runs lsof, so it stays off the network.
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             self?.refresh()
+        }
+    }
+
+    /// launchd and a manual launch can both start a copy. The newest one wins,
+    /// so taking the agent over never leaves two icons in the menu bar.
+    private func retireOtherInstances() {
+        guard let identifier = Bundle.main.bundleIdentifier else { return }
+        let mine = ProcessInfo.processInfo.processIdentifier
+        for other in NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
+        where other.processIdentifier != mine {
+            other.terminate()
         }
     }
 
@@ -185,26 +201,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toggleItem.isEnabled = !isBusy
         edgeItem.isEnabled = !isBusy
         exitIPItem.isEnabled = state.isRunning && !isBusy
-        loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        autoItem.state = state.autoReconnect ? .on : .off
+        autoItem.isEnabled = !isBusy
+        keepItem.state = state.keepRunning ? .on : .off
+        keepItem.isEnabled = !isBusy
     }
 
-    @objc private func toggleOpenAtLogin() {
-        let service = SMAppService.mainApp
-        do {
-            if service.status == .enabled {
-                try service.unregister()
-            } else {
-                try service.register()
-            }
-        } catch {
-            // The usual cause is a bundle macOS will not register: still in
-            // build/, on a different volume, or quarantined after a download.
-            report(
-                title: "Could not change the login item",
-                message: "\(error.localizedDescription)\n\nInstall the app with 'make install' and try again."
-            )
-        }
-        render()
+    /// Supervision is a launchd concern, and launchd plists are written by the
+    /// CLI, so the app only ever asks for the change and re-reads the result.
+    @objc private func toggleAutoReconnect() {
+        perform(["--auto", state.autoReconnect ? "off" : "on"]) { _ in }
+    }
+
+    @objc private func toggleKeepRunning() {
+        perform(["--keep-running", state.keepRunning ? "off" : "on"]) { _ in }
     }
 
     /// Serializes user actions so a slow `ssh` handshake cannot overlap a stop.

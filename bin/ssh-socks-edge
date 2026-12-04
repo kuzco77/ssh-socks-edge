@@ -16,15 +16,50 @@ PROFILE_DIR="${SSH_SOCKS_EDGE_PROFILE:-$HOME/.local/share/ssh-socks-edge}"
 EDGE_BIN="${SSH_SOCKS_EDGE_BIN:-/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge}"
 TUNNEL_WAIT_SECONDS="${SSH_SOCKS_TUNNEL_WAIT:-5}"
 
+# launchd is what keeps things up across a dropped connection, a crash and a
+# logout. Both agents live in the per-user domain, so none of this needs root.
+AGENT_DIR="${SSH_SOCKS_AGENT_DIR:-$HOME/Library/LaunchAgents}"
+LOG_DIR="${SSH_SOCKS_LOG_DIR:-$HOME/Library/Logs/ssh-socks-edge}"
+TUNNEL_LABEL="local.ssh-socks-edge.tunnel"
+MENUBAR_LABEL="local.ssh-socks-edge.menubar"
+MENUBAR_APP="${SSH_SOCKS_MENUBAR_APP:-$HOME/Applications/ssh-socks-edge.app}"
+MENUBAR_EXEC="ssh-socks-edge-menubar"
+
+# ssh only notices a peer that went away if it is told to probe for one. Without
+# these, a laptop that sleeps or changes network keeps a listening socket that
+# forwards nothing, and launchd never gets the exit it needs to reconnect.
+ALIVE_INTERVAL="${SSH_SOCKS_ALIVE_INTERVAL:-10}"
+ALIVE_COUNT="${SSH_SOCKS_ALIVE_COUNT:-3}"
+ssh_tunnel_opts=(
+  -o "ExitOnForwardFailure=yes"
+  -o "ServerAliveInterval=$ALIVE_INTERVAL"
+  -o "ServerAliveCountMax=$ALIVE_COUNT"
+  # The tunnel must own its connection. Under a ControlMaster that the user's
+  # ssh config set up, this process would be a mux client: it would hand the
+  # forward to the master, exit 0 with nothing to wait for, and take the
+  # forward down with it. The port would never start listening.
+  -o "ControlPath=none"
+)
+
+# A launchd job inherits no shell profile, so spell the search path out.
+TOOL_PATH="/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
+
 usage() {
   cat <<'EOF'
 Usage:
   ssh-socks-edge [url ...]   Ensure the SSH SOCKS5 tunnel, then launch the tunneled Edge profile
   ssh-socks-edge --start     Ensure the SSH tunnel without launching a browser
-  ssh-socks-edge --stop      Stop the SSH tunnel
+  ssh-socks-edge --stop      Stop the SSH tunnel, and auto-reconnect with it
   ssh-socks-edge --status    Report tunnel state and the observed exit IP
   ssh-socks-edge --state     Report tunnel state as key=value lines, without any network call
   ssh-socks-edge --ip        Print the exit IP observed through the tunnel
+  ssh-socks-edge --auto [on|off]
+                             Show or set auto-reconnect: launchd keeps the tunnel up
+                             and reopens it whenever the connection drops
+  ssh-socks-edge --keep-running [on|off]
+                             Show or set whether launchd starts the menu bar app at
+                             login and restarts it if it ever crashes
+  ssh-socks-edge --supervise Run the tunnel in the foreground (launchd calls this)
   ssh-socks-edge --help      Show this message
 
 Environment overrides:
@@ -34,12 +69,21 @@ Environment overrides:
   SSH_SOCKS_EDGE_PROFILE  (default: ~/.local/share/ssh-socks-edge)
   SSH_SOCKS_EDGE_BIN      (default: /Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge)
   SSH_SOCKS_TUNNEL_WAIT   (default: 5)
+  SSH_SOCKS_MENUBAR_APP   (default: ~/Applications/ssh-socks-edge.app)
+  SSH_SOCKS_ALIVE_INTERVAL (default: 10, seconds between ssh keepalive probes)
+  SSH_SOCKS_ALIVE_COUNT   (default: 3, missed probes before ssh gives up)
 EOF
 }
 
 die() {
   printf 'ssh-socks-edge: %s\n' "$1" >&2
   exit "${2:-1}"
+}
+
+require_host() {
+  if [ -z "$SSH_HOST" ]; then
+    die "no SSH host configured. Set SSH_SOCKS_HOST, or put SSH_SOCKS_HOST=\"\${SSH_SOCKS_HOST:-your-host}\" in $CONFIG_FILE"
+  fi
 }
 
 tunnel_pid() {
@@ -50,6 +94,290 @@ tunnel_pid() {
 exit_ip() {
   curl --silent --show-error --fail --max-time 10 \
     --socks5-hostname "127.0.0.1:$SOCKS_PORT" https://ifconfig.me 2>&1
+}
+
+wait_for_tunnel() {
+  local waited=0
+  while [ "$waited" -lt "$TUNNEL_WAIT_SECONDS" ]; do
+    if [ -n "$(tunnel_pid)" ]; then
+      return 0
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  return 1
+}
+
+wait_for_free_port() {
+  local waited=0
+  while [ "$waited" -lt "$TUNNEL_WAIT_SECONDS" ]; do
+    if [ -z "$(tunnel_pid)" ]; then
+      return 0
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  return 1
+}
+
+# --- launchd agents -------------------------------------------------------
+
+# The path this script was invoked through. launchd needs an absolute program,
+# and it must keep working after the caller's PATH is gone.
+self_path() {
+  local dir
+  dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+  printf '%s/%s' "$dir" "$(basename "${BASH_SOURCE[0]}")"
+}
+
+gui_target() {
+  printf 'gui/%s' "$(id -u)"
+}
+
+agent_plist() {
+  printf '%s/%s.plist' "$AGENT_DIR" "$1"
+}
+
+# The plist on disk is the single source of truth for "is this turned on". It is
+# a stat, so --state stays cheap enough for the menu bar app to poll it.
+agent_enabled() {
+  [ -f "$(agent_plist "$1")" ]
+}
+
+agent_bootout() {
+  launchctl bootout "$(gui_target)/$1" >/dev/null 2>&1 || true
+}
+
+agent_bootstrap() {
+  launchctl bootstrap "$(gui_target)" "$(agent_plist "$1")" >/dev/null 2>&1 || true
+}
+
+xml_escape() {
+  printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+}
+
+write_tunnel_agent() {
+  mkdir -p "$AGENT_DIR" "$LOG_DIR"
+  # KeepAlive is unconditional here: any ssh exit at all means the tunnel is
+  # gone, and reopening it is exactly what auto-reconnect promises.
+  cat >"$(agent_plist "$TUNNEL_LABEL")" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>$TUNNEL_LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$(xml_escape "$(self_path)")</string>
+    <string>--supervise</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>$TOOL_PATH</string>
+    <key>SSH_SOCKS_PORT</key>
+    <string>$(xml_escape "$SOCKS_PORT")</string>
+    <key>SSH_SOCKS_HOST</key>
+    <string>$(xml_escape "$SSH_HOST")</string>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>$(xml_escape "$LOG_DIR/tunnel.log")</string>
+  <key>StandardErrorPath</key>
+  <string>$(xml_escape "$LOG_DIR/tunnel.log")</string>
+</dict>
+</plist>
+EOF
+}
+
+write_menubar_agent() {
+  mkdir -p "$AGENT_DIR" "$LOG_DIR"
+  # SuccessfulExit false, not plain KeepAlive: Quit in the menu exits zero and
+  # must stay quit, while a crash exits non-zero and must come back.
+  cat >"$(agent_plist "$MENUBAR_LABEL")" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>$MENUBAR_LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$(xml_escape "$MENUBAR_APP/Contents/MacOS/$MENUBAR_EXEC")</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>$TOOL_PATH</string>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>$(xml_escape "$LOG_DIR/menubar.log")</string>
+  <key>StandardErrorPath</key>
+  <string>$(xml_escape "$LOG_DIR/menubar.log")</string>
+</dict>
+</plist>
+EOF
+}
+
+menubar_running() {
+  pgrep -x "$MENUBAR_EXEC" >/dev/null 2>&1
+}
+
+# --- auto-reconnect -------------------------------------------------------
+
+auto_disable() {
+  agent_bootout "$TUNNEL_LABEL"
+  rm -f "$(agent_plist "$TUNNEL_LABEL")"
+}
+
+auto_on() {
+  require_host
+  # A tunnel opened by hand already holds the port, so the supervised one would
+  # exit on arrival. Hand the port over before launchd takes charge of it.
+  local pid
+  pid="$(tunnel_pid)"
+  if [ -n "$pid" ]; then
+    kill "$pid" 2>/dev/null || true
+    wait_for_free_port || die "could not free 127.0.0.1:$SOCKS_PORT (pid $pid)"
+  fi
+  write_tunnel_agent
+  agent_bootout "$TUNNEL_LABEL"
+  agent_bootstrap "$TUNNEL_LABEL"
+  wait_for_tunnel ||
+    die "auto-reconnect is on but the tunnel did not come up. See $LOG_DIR/tunnel.log"
+}
+
+auto_off() {
+  local was_up=""
+  if [ -n "$(tunnel_pid)" ]; then
+    was_up=1
+  fi
+  auto_disable
+  wait_for_free_port || true
+  # Turning supervision off should not drop the browsing session it was holding.
+  if [ -n "$was_up" ] && [ -z "$(tunnel_pid)" ]; then
+    ensure_tunnel
+  fi
+}
+
+cmd_auto() {
+  case "${1:-}" in
+    on)
+      auto_on
+      printf 'auto-reconnect: on (launchd supervises the tunnel to %s)\n' "$SSH_HOST"
+      ;;
+    off)
+      auto_off
+      printf 'auto-reconnect: off\n'
+      ;;
+    "")
+      if agent_enabled "$TUNNEL_LABEL"; then
+        printf 'auto-reconnect: on\n'
+      else
+        printf 'auto-reconnect: off\n'
+      fi
+      ;;
+    *)
+      die "--auto takes on or off, not: $1" 2
+      ;;
+  esac
+}
+
+# --- menu bar app supervision ---------------------------------------------
+
+keep_on() {
+  local exe="$MENUBAR_APP/Contents/MacOS/$MENUBAR_EXEC"
+  if [ ! -x "$exe" ]; then
+    die "menu bar app is not installed at $MENUBAR_APP. Run 'make install' first."
+  fi
+  write_menubar_agent
+  launchctl enable "$(gui_target)/$MENUBAR_LABEL" >/dev/null 2>&1 || true
+  # Bootstrapping on top of a copy that is already in the menu bar would put a
+  # second icon there. When the app is up, the agent takes over at next login.
+  if ! menubar_running; then
+    agent_bootout "$MENUBAR_LABEL"
+    agent_bootstrap "$MENUBAR_LABEL"
+  fi
+}
+
+keep_off() {
+  rm -f "$(agent_plist "$MENUBAR_LABEL")"
+  launchctl disable "$(gui_target)/$MENUBAR_LABEL" >/dev/null 2>&1 || true
+}
+
+cmd_keep_running() {
+  case "${1:-}" in
+    on)
+      keep_on
+      if menubar_running; then
+        printf 'keep running: on (takes over at the next login)\n'
+      else
+        printf 'keep running: on\n'
+      fi
+      ;;
+    off)
+      keep_off
+      printf 'keep running: off (the app stays in the menu bar until you quit it)\n'
+      ;;
+    "")
+      if agent_enabled "$MENUBAR_LABEL"; then
+        printf 'keep running: on\n'
+      else
+        printf 'keep running: off\n'
+      fi
+      ;;
+    *)
+      die "--keep-running takes on or off, not: $1" 2
+      ;;
+  esac
+}
+
+# --- tunnel ---------------------------------------------------------------
+
+# launchd's program: ssh runs in the foreground so that its exit is the signal
+# to reconnect. Backgrounding it here would make launchd restart it forever.
+cmd_supervise() {
+  require_host
+  if [ -n "$(tunnel_pid)" ]; then
+    die "127.0.0.1:$SOCKS_PORT is already in use"
+  fi
+  # BatchMode: under launchd there is no terminal, so a passphrase or host key
+  # prompt would hang forever instead of failing and being retried.
+  exec ssh -N -D "127.0.0.1:$SOCKS_PORT" \
+    "${ssh_tunnel_opts[@]}" -o "BatchMode=yes" "$SSH_HOST"
+}
+
+ensure_tunnel() {
+  require_host
+
+  if [ -n "$(tunnel_pid)" ]; then
+    return 0
+  fi
+
+  if agent_enabled "$TUNNEL_LABEL"; then
+    launchctl kickstart "$(gui_target)/$TUNNEL_LABEL" >/dev/null 2>&1 || true
+  else
+    ssh -f -N -D "127.0.0.1:$SOCKS_PORT" "${ssh_tunnel_opts[@]}" "$SSH_HOST" ||
+      die "ssh failed to open the tunnel to $SSH_HOST"
+  fi
+
+  wait_for_tunnel ||
+    die "tunnel did not start listening on 127.0.0.1:$SOCKS_PORT within ${TUNNEL_WAIT_SECONDS}s"
 }
 
 # Machine-readable and cheap: the menu bar app polls this, so it must never
@@ -63,10 +391,22 @@ cmd_state() {
     printf 'state=down\n'
   fi
   printf 'port=%s\nhost=%s\n' "$SOCKS_PORT" "$SSH_HOST"
+  if agent_enabled "$TUNNEL_LABEL"; then
+    printf 'auto=on\n'
+  else
+    printf 'auto=off\n'
+  fi
+  if agent_enabled "$MENUBAR_LABEL"; then
+    printf 'keep=on\n'
+  else
+    printf 'keep=off\n'
+  fi
 }
 
 cmd_ip() {
-  [ -n "$(tunnel_pid)" ] || die "tunnel is not running on 127.0.0.1:$SOCKS_PORT"
+  if [ -z "$(tunnel_pid)" ]; then
+    die "tunnel is not running on 127.0.0.1:$SOCKS_PORT"
+  fi
   local ip status=0
   ip="$(exit_ip)" || status=$?
   [ "$status" -eq 0 ] || die "could not reach ifconfig.me through the tunnel: $ip"
@@ -78,13 +418,23 @@ cmd_status() {
   pid="$(tunnel_pid)"
   if [ -z "$pid" ]; then
     printf 'tunnel: not running (127.0.0.1:%s)\n' "$SOCKS_PORT"
+    cmd_auto ""
     return 0
   fi
   printf 'tunnel: running (pid %s, 127.0.0.1:%s -> %s)\n' "$pid" "$SOCKS_PORT" "$SSH_HOST"
+  cmd_auto ""
   printf 'exit ip: %s\n' "$(exit_ip)"
 }
 
 cmd_stop() {
+  # A supervised tunnel would be reopened within seconds, so stopping it has to
+  # mean stopping the supervisor too. The menu checkbox reflects that.
+  if agent_enabled "$TUNNEL_LABEL"; then
+    auto_disable
+    wait_for_free_port || true
+    printf 'auto-reconnect: off (a supervised tunnel would have come straight back)\n'
+  fi
+
   local pid
   pid="$(tunnel_pid)"
   if [ -z "$pid" ]; then
@@ -98,29 +448,6 @@ cmd_stop() {
 cmd_start() {
   ensure_tunnel
   printf 'tunnel: running (pid %s, 127.0.0.1:%s -> %s)\n' "$(tunnel_pid)" "$SOCKS_PORT" "$SSH_HOST"
-}
-
-ensure_tunnel() {
-  [ -n "$SSH_HOST" ] ||
-    die "no SSH host configured. Set SSH_SOCKS_HOST, or put SSH_SOCKS_HOST=\"\${SSH_SOCKS_HOST:-your-host}\" in $CONFIG_FILE"
-
-  if [ -n "$(tunnel_pid)" ]; then
-    return 0
-  fi
-
-  ssh -f -N -D "127.0.0.1:$SOCKS_PORT" "$SSH_HOST" ||
-    die "ssh failed to open the tunnel to $SSH_HOST"
-
-  local waited=0
-  while [ "$waited" -lt "$TUNNEL_WAIT_SECONDS" ]; do
-    if [ -n "$(tunnel_pid)" ]; then
-      return 0
-    fi
-    sleep 1
-    waited=$((waited + 1))
-  done
-
-  die "tunnel did not start listening on 127.0.0.1:$SOCKS_PORT within ${TUNNEL_WAIT_SECONDS}s"
 }
 
 launch_edge() {
@@ -160,6 +487,18 @@ main() {
       ;;
     --stop)
       cmd_stop
+      return 0
+      ;;
+    --auto)
+      cmd_auto "${2:-}"
+      return 0
+      ;;
+    --keep-running)
+      cmd_keep_running "${2:-}"
+      return 0
+      ;;
+    --supervise)
+      cmd_supervise
       return 0
       ;;
     -*)

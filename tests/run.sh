@@ -15,6 +15,11 @@ mkdir -p "$STUB_DIR"
 export SSH_SOCKS_CONFIG="$TMP_ROOT/no-such-config"
 export SSH_SOCKS_HOST="stub-host"
 
+# Nothing here may reach the real launchd agents, logs or installed app bundle.
+export SSH_SOCKS_AGENT_DIR="$TMP_ROOT/agents"
+export SSH_SOCKS_LOG_DIR="$TMP_ROOT/logs"
+export SSH_SOCKS_MENUBAR_APP="$TMP_ROOT/no-such-app.app"
+
 cleanup() {
   local pid
   pid="$(lsof -nP -iTCP@127.0.0.1:"$TEST_PORT" -sTCP:LISTEN -t 2>/dev/null | head -n 1)"
@@ -289,6 +294,188 @@ env -u SSH_SOCKS_HOST SSH_SOCKS_CONFIG="$config_file" SSH_SOCKS_PORT="$TEST_PORT
   "$SCRIPT" >/dev/null 2>&1
 ssh_args="$(cat "$TMP_ROOT/ssh-args" 2>/dev/null || printf '')"
 assert_contains "$ssh_args" "config-host" "config file supplies the host"
+
+printf 'test: launchd supervision\n'
+
+# launchctl is stubbed so the suite never bootstraps a real agent.
+TUNNEL_PLIST="$SSH_SOCKS_AGENT_DIR/local.ssh-socks-edge.tunnel.plist"
+MENUBAR_PLIST="$SSH_SOCKS_AGENT_DIR/local.ssh-socks-edge.menubar.plist"
+
+cat >"$STUB_DIR/launchctl" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$TMP_ROOT/launchctl-args"
+case "\$1" in
+  bootstrap)
+    nc -l 127.0.0.1 $TEST_PORT >/dev/null 2>&1 &
+    ;;
+  bootout)
+    pid="\$(lsof -nP -iTCP@127.0.0.1:$TEST_PORT -sTCP:LISTEN -t 2>/dev/null | head -n 1)"
+    if [ -n "\$pid" ]; then kill "\$pid" 2>/dev/null; fi
+    ;;
+esac
+exit 0
+STUB
+chmod +x "$STUB_DIR/launchctl"
+
+clear_port() {
+  local pid
+  pid="$(lsof -nP -iTCP@127.0.0.1:"$TEST_PORT" -sTCP:LISTEN -t 2>/dev/null | head -n 1)"
+  if [ -n "$pid" ]; then
+    kill "$pid" 2>/dev/null
+  fi
+  sleep 1
+}
+
+run_cli() {
+  SSH_SOCKS_PORT="$TEST_PORT" SSH_SOCKS_EDGE_BIN="$STUB_DIR/edge-stub" \
+    SSH_SOCKS_EDGE_PROFILE="$TMP_ROOT/profile-agents" "$SCRIPT" "$@" 2>&1
+}
+
+clear_port
+rm -f "$TUNNEL_PLIST" "$MENUBAR_PLIST" "$TMP_ROOT/launchctl-args"
+
+# an unsupervised tunnel must still ask ssh to notice a peer that went away
+rm -f "$TMP_ROOT/ssh-args"
+run_cli --start >/dev/null 2>&1
+ssh_args="$(cat "$TMP_ROOT/ssh-args" 2>/dev/null || printf '')"
+assert_contains "$ssh_args" "-o ServerAliveInterval=10" "ssh probes for a dead peer"
+assert_contains "$ssh_args" "-o ServerAliveCountMax=3" "ssh gives up after three missed probes"
+assert_contains "$ssh_args" "-o ExitOnForwardFailure=yes" "ssh fails when the forward cannot be opened"
+assert_contains "$ssh_args" "-o ControlPath=none" "ssh owns its connection instead of joining a ControlMaster"
+clear_port
+
+# default is off, and reading the state must stay free of launchctl
+rm -f "$TMP_ROOT/launchctl-args"
+out="$(run_cli --auto)"
+assert_contains "$out" "auto-reconnect: off" "--auto defaults to off"
+out="$(run_cli --state)"
+assert_contains "$out" "auto=off" "--state reports auto-reconnect off"
+assert_contains "$out" "keep=off" "--state reports keep running off"
+if [ -f "$TMP_ROOT/launchctl-args" ]; then
+  fail "--state does not shell out to launchctl" "launchctl was invoked"
+else
+  pass "--state does not shell out to launchctl"
+fi
+
+out="$(run_cli --auto bogus)"
+status=$?
+assert_status 2 "$status" "--auto rejects an unknown word"
+assert_contains "$out" "takes on or off" "--auto names the valid words"
+
+# turning it on writes the agent and hands the port to launchd
+out="$(run_cli --auto on)"
+status=$?
+assert_status 0 "$status" "--auto on exits 0"
+assert_contains "$out" "auto-reconnect: on" "--auto on reports the new state"
+plist="$(cat "$TUNNEL_PLIST" 2>/dev/null || printf '')"
+assert_contains "$plist" "local.ssh-socks-edge.tunnel" "the tunnel agent carries its label"
+assert_contains "$plist" "--supervise" "the tunnel agent runs the foreground tunnel"
+assert_contains "$plist" "<key>KeepAlive</key>" "the tunnel agent is restarted when ssh exits"
+assert_contains "$plist" "<key>RunAtLoad</key>" "the tunnel agent starts at login"
+launchctl_args="$(cat "$TMP_ROOT/launchctl-args" 2>/dev/null || printf '')"
+assert_contains "$launchctl_args" "bootstrap" "--auto on bootstraps the agent"
+out="$(run_cli --state)"
+assert_contains "$out" "auto=on" "--state reports auto-reconnect on"
+assert_contains "$out" "state=up" "--auto on leaves the tunnel up"
+
+# stopping must take the supervisor with it, or the tunnel would come straight back
+out="$(run_cli --stop)"
+status=$?
+assert_status 0 "$status" "--stop exits 0 with a supervised tunnel"
+assert_contains "$out" "auto-reconnect: off" "--stop turns auto-reconnect off"
+if [ -f "$TUNNEL_PLIST" ]; then
+  fail "--stop removes the tunnel agent" "the plist is still on disk"
+else
+  pass "--stop removes the tunnel agent"
+fi
+clear_port
+
+# turning it off again must not drop a tunnel that was already carrying traffic
+run_cli --auto on >/dev/null 2>&1
+rm -f "$TMP_ROOT/ssh-args"
+out="$(run_cli --auto off)"
+status=$?
+assert_status 0 "$status" "--auto off exits 0"
+assert_contains "$out" "auto-reconnect: off" "--auto off reports the new state"
+if [ -f "$TUNNEL_PLIST" ]; then
+  fail "--auto off removes the tunnel agent" "the plist is still on disk"
+else
+  pass "--auto off removes the tunnel agent"
+fi
+ssh_args="$(cat "$TMP_ROOT/ssh-args" 2>/dev/null || printf '')"
+assert_contains "$ssh_args" "-f -N -D 127.0.0.1:$TEST_PORT" "--auto off reopens an unsupervised tunnel"
+clear_port
+
+printf 'test: the supervised tunnel command\n'
+
+rm -f "$TMP_ROOT/ssh-args"
+out="$(run_cli --supervise)"
+status=$?
+assert_status 0 "$status" "--supervise exits with ssh"
+ssh_args="$(cat "$TMP_ROOT/ssh-args" 2>/dev/null || printf '')"
+assert_contains "$ssh_args" "-N -D 127.0.0.1:$TEST_PORT" "--supervise opens the dynamic forward"
+assert_contains "$ssh_args" "-o BatchMode=yes" "--supervise never waits on a prompt"
+assert_contains "$ssh_args" "-o ControlPath=none" "--supervise owns its connection, so the forward outlives the handshake"
+assert_not_contains "$ssh_args" "-f " "--supervise keeps ssh in the foreground"
+clear_port
+
+# a port that is already taken must not be shadowed by a second tunnel
+nc -l 127.0.0.1 "$TEST_PORT" >/dev/null 2>&1 &
+sleep 1
+out="$(run_cli --supervise)"
+status=$?
+if [ "$status" -ne 0 ]; then
+  pass "--supervise refuses a port that is in use"
+else
+  fail "--supervise refuses a port that is in use" "expected non-zero exit, got 0"
+fi
+assert_contains "$out" "already in use" "--supervise says why it refused"
+clear_port
+
+printf 'test: keeping the menu bar app running\n'
+
+rm -f "$TMP_ROOT/launchctl-args"
+out="$(SSH_SOCKS_MENUBAR_APP="$TMP_ROOT/no-such.app" run_cli --keep-running on)"
+status=$?
+if [ "$status" -ne 0 ]; then
+  pass "--keep-running on without an installed app exits non-zero"
+else
+  fail "--keep-running on without an installed app exits non-zero" "expected non-zero exit, got 0"
+fi
+assert_contains "$out" "make install" "--keep-running on says how to install the app"
+if [ -f "$MENUBAR_PLIST" ]; then
+  fail "--keep-running on writes no agent for a missing app" "the plist was written anyway"
+else
+  pass "--keep-running on writes no agent for a missing app"
+fi
+
+fake_app="$TMP_ROOT/fake.app"
+mkdir -p "$fake_app/Contents/MacOS"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$fake_app/Contents/MacOS/ssh-socks-edge-menubar"
+chmod +x "$fake_app/Contents/MacOS/ssh-socks-edge-menubar"
+
+out="$(SSH_SOCKS_MENUBAR_APP="$fake_app" run_cli --keep-running on)"
+status=$?
+assert_status 0 "$status" "--keep-running on exits 0"
+assert_contains "$out" "keep running: on" "--keep-running on reports the new state"
+plist="$(cat "$MENUBAR_PLIST" 2>/dev/null || printf '')"
+assert_contains "$plist" "local.ssh-socks-edge.menubar" "the menu bar agent carries its label"
+assert_contains "$plist" "$fake_app/Contents/MacOS/ssh-socks-edge-menubar" "the menu bar agent runs the installed binary"
+assert_contains "$plist" "<key>RunAtLoad</key>" "the menu bar agent starts at login"
+assert_contains "$plist" "<key>SuccessfulExit</key>" "the menu bar agent restarts only after a crash"
+out="$(run_cli --state)"
+assert_contains "$out" "keep=on" "--state reports keep running on"
+
+out="$(SSH_SOCKS_MENUBAR_APP="$fake_app" run_cli --keep-running off)"
+status=$?
+assert_status 0 "$status" "--keep-running off exits 0"
+assert_contains "$out" "keep running: off" "--keep-running off reports the new state"
+if [ -f "$MENUBAR_PLIST" ]; then
+  fail "--keep-running off removes the menu bar agent" "the plist is still on disk"
+else
+  pass "--keep-running off removes the menu bar agent"
+fi
+clear_port
 
 if [ "$FAILURES" -gt 0 ]; then
   printf '\n%s test(s) failed\n' "$FAILURES" >&2
