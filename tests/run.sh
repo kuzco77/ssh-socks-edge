@@ -13,6 +13,7 @@ mkdir -p "$STUB_DIR"
 
 # Never read the machine's real config, and never depend on its real host.
 export SSH_SOCKS_CONFIG="$TMP_ROOT/no-such-config"
+export SSH_SOCKS_SSH_CONFIG="$TMP_ROOT/no-such-ssh-config"
 export SSH_SOCKS_HOST="stub-host"
 
 # Nothing here may reach the real launchd agents, logs or installed app bundle.
@@ -277,6 +278,7 @@ else
   fail "missing host exits non-zero" "expected non-zero exit, got 0"
 fi
 assert_contains "$out" "SSH_SOCKS_HOST" "missing host names the variable to set"
+assert_contains "$out" "--setup" "missing host points at --setup"
 if [ -f "$TMP_ROOT/ssh-args" ]; then
   fail "missing host never invokes ssh" "ssh was invoked with no host configured"
 else
@@ -475,6 +477,99 @@ if [ -f "$MENUBAR_PLIST" ]; then
 else
   pass "--keep-running off removes the menu bar agent"
 fi
+clear_port
+
+printf 'test: host selection\n'
+
+ssh_config="$TMP_ROOT/ssh_config"
+mkdir -p "$TMP_ROOT/ssh_config.d"
+cat >"$ssh_config" <<CONFIG
+Host *
+  ServerAliveInterval 5
+Host alpha beta !gamma
+  HostName 192.0.2.10
+host=delta
+Include $TMP_ROOT/ssh_config.d/*.conf
+Host web-?
+CONFIG
+printf 'Host "epsilon" alpha\n' >"$TMP_ROOT/ssh_config.d/extra.conf"
+
+saved_config="$TMP_ROOT/saved-config"
+printf 'SSH_SOCKS_TUNNEL_WAIT="${SSH_SOCKS_TUNNEL_WAIT:-5}"\n' >"$saved_config"
+
+# The environment host would override anything saved, so these runs drop it.
+run_saved() {
+  env -u SSH_SOCKS_HOST SSH_SOCKS_CONFIG="$saved_config" SSH_SOCKS_SSH_CONFIG="$ssh_config" \
+    SSH_SOCKS_PORT="$TEST_PORT" SSH_SOCKS_EDGE_BIN="$STUB_DIR/edge-stub" \
+    SSH_SOCKS_EDGE_PROFILE="$TMP_ROOT/profile-hosts" "$SCRIPT" "$@" 2>&1
+}
+
+out="$(run_saved --hosts </dev/null)"
+expected_hosts="$(printf 'alpha\nbeta\ndelta\nepsilon')"
+if [ "$out" = "$expected_hosts" ]; then
+  pass "--hosts lists concrete aliases once, following Include"
+else
+  fail "--hosts lists concrete aliases once, following Include" "got: $(printf '%s' "$out" | tr '\n' ' ')"
+fi
+
+out="$(run_saved --host </dev/null)"
+assert_contains "$out" "--setup" "--host with nothing saved points at --setup"
+
+out="$(run_saved --host '-oProxyCommand=touch /tmp/pwned' </dev/null)"
+status=$?
+assert_status 2 "$status" "--host rejects a name ssh would read as an option"
+out="$(run_saved --host 'x$(id)' </dev/null)"
+status=$?
+assert_status 2 "$status" "--host rejects a name the sourced config would execute"
+assert_not_contains "$(cat "$saved_config")" "SSH_SOCKS_HOST" "a rejected host is never saved"
+
+# picking from the list: a bad answer is asked again, and auto-reconnect is declined
+rm -f "$TUNNEL_PLIST"
+out="$(printf 'nope\n2\nn\n' | run_saved --setup)"
+status=$?
+assert_status 0 "$status" "--setup exits 0"
+assert_contains "$out" "Enter a number from the list" "--setup asks again after a bad answer"
+assert_contains "$out" "host: beta" "--setup reports the picked host"
+assert_contains "$out" "auto-reconnect: off" "--setup reports auto-reconnect declined"
+saved="$(cat "$saved_config")"
+assert_contains "$saved" 'SSH_SOCKS_HOST="${SSH_SOCKS_HOST:-beta}"' "--setup saves the host so the environment still wins"
+assert_contains "$saved" "SSH_SOCKS_TUNNEL_WAIT" "--setup keeps the rest of the config"
+if [ -f "$TUNNEL_PLIST" ]; then
+  fail "declining auto-reconnect writes no agent" "the plist was written anyway"
+else
+  pass "declining auto-reconnect writes no agent"
+fi
+out="$(run_saved --state </dev/null)"
+assert_contains "$out" "host=beta" "the saved host is used on the next run"
+
+# switching hosts moves a running tunnel instead of leaving it on the old host
+clear_port
+run_saved --start </dev/null >/dev/null
+rm -f "$TMP_ROOT/ssh-args"
+out="$(run_saved --host delta </dev/null)"
+status=$?
+assert_status 0 "$status" "--host exits 0"
+saved="$(cat "$saved_config")"
+assert_contains "$saved" ":-delta}" "--host saves the new host"
+assert_not_contains "$saved" ":-beta}" "--host replaces the old host line"
+ssh_args="$(cat "$TMP_ROOT/ssh-args" 2>/dev/null || printf '')"
+assert_contains "$ssh_args" " delta" "--host reopens a running tunnel on the new host"
+clear_port
+
+# accepting auto-reconnect in setup hands the picked host to launchd
+out="$(printf '1\ny\n' | run_saved --setup)"
+status=$?
+assert_status 0 "$status" "--setup with auto-reconnect exits 0"
+assert_contains "$out" "auto-reconnect: on" "--setup turns auto-reconnect on when asked"
+plist="$(cat "$TUNNEL_PLIST" 2>/dev/null || printf '')"
+assert_contains "$plist" "<string>alpha</string>" "the tunnel agent carries the picked host"
+
+# a supervised tunnel has the host baked into its agent, so switching rewrites it
+run_saved --host epsilon </dev/null >/dev/null
+plist="$(cat "$TUNNEL_PLIST" 2>/dev/null || printf '')"
+assert_contains "$plist" "<string>epsilon</string>" "--host rewrites the supervised tunnel's host"
+assert_not_contains "$plist" "<string>alpha</string>" "--host drops the old host from the agent"
+run_saved --auto off </dev/null >/dev/null
 clear_port
 
 if [ "$FAILURES" -gt 0 ]; then

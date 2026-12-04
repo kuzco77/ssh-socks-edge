@@ -126,8 +126,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var state = TunnelState()
     private var isBusy = false
     private var refreshTimer: Timer?
+    private var hosts: [String] = []
 
     private let statusLine = NSMenuItem(title: "Checking…", action: nil, keyEquivalent: "")
+    private let hostItem = NSMenuItem(title: "Host", action: nil, keyEquivalent: "")
     private let toggleItem = NSMenuItem(title: "Start Tunnel", action: #selector(toggleTunnel), keyEquivalent: "t")
     private let edgeItem = NSMenuItem(title: "Open Tunneled Edge", action: #selector(openEdge), keyEquivalent: "e")
     private let exitIPItem = NSMenuItem(title: "Show Exit IP", action: #selector(showExitIP), keyEquivalent: "i")
@@ -141,7 +143,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let menu = NSMenu()
         menu.delegate = self
         statusLine.isEnabled = false
-        for item in [statusLine, toggleItem, edgeItem, exitIPItem, autoItem, keepItem] {
+        hostItem.submenu = NSMenu()
+        for item in [statusLine, hostItem, toggleItem, edgeItem, exitIPItem, autoItem, keepItem] {
             item.target = self
             menu.addItem(item)
         }
@@ -153,6 +156,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         render()
         refresh()
+        refreshHosts()
         // Cheap poll: --state only runs lsof, so it stays off the network.
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             self?.refresh()
@@ -172,6 +176,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         refresh()
+        refreshHosts()
+    }
+
+    /// ~/.ssh/config changes rarely, so it is re-read when the menu opens
+    /// rather than on the poll timer.
+    private func refreshHosts() {
+        work.async { [weak self] in
+            let result = CLI.run(["--hosts"])
+            guard result.succeeded else { return }
+            let parsed = result.stdout
+                .split(separator: "\n")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            DispatchQueue.main.async {
+                self?.hosts = parsed
+                self?.render()
+            }
+        }
+    }
+
+    /// Rebuilds only when the list itself changed: render runs on every poll,
+    /// and replacing the items under an open submenu would reset it.
+    private func renderHosts() {
+        guard let submenu = hostItem.submenu else { return }
+        hostItem.title = state.host.isEmpty ? "Host: none" : "Host: \(state.host)"
+        hostItem.isEnabled = !isBusy
+
+        let placeholder = "No hosts in ~/.ssh/config"
+        let titles = hosts.isEmpty ? [placeholder] : hosts
+        if submenu.items.map(\.title) != titles {
+            submenu.removeAllItems()
+            if hosts.isEmpty {
+                submenu.addItem(NSMenuItem(title: placeholder, action: nil, keyEquivalent: ""))
+            }
+            for host in hosts {
+                let item = NSMenuItem(title: host, action: #selector(selectHost(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = host
+                submenu.addItem(item)
+            }
+        }
+        for item in submenu.items where item.representedObject != nil {
+            item.state = item.title == state.host ? .on : .off
+            item.isEnabled = !isBusy
+        }
+    }
+
+    /// The CLI saves the choice and moves a running tunnel, supervised or not.
+    @objc private func selectHost(_ sender: NSMenuItem) {
+        guard let host = sender.representedObject as? String, host != state.host else { return }
+        perform(["--host", host]) { _ in }
     }
 
     private func refresh() {
@@ -205,6 +260,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         autoItem.isEnabled = !isBusy
         keepItem.state = state.keepRunning ? .on : .off
         keepItem.isEnabled = !isBusy
+        renderHosts()
     }
 
     /// Supervision is a launchd concern, and launchd plists are written by the

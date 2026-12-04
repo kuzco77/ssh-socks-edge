@@ -5,6 +5,9 @@ set -euo pipefail
 # Optional untracked config for machine-local defaults. Use the ${VAR:-default}
 # form inside it so real environment variables still take precedence.
 CONFIG_FILE="${SSH_SOCKS_CONFIG:-$HOME/.config/ssh-socks-edge/config}"
+# Read before the config is sourced: it is the only way to tell a host the
+# environment forced from one that --setup saved.
+ENV_HOST="${SSH_SOCKS_HOST:-}"
 if [ -f "$CONFIG_FILE" ]; then
   # shellcheck source=/dev/null
   . "$CONFIG_FILE"
@@ -15,6 +18,7 @@ SOCKS_PORT="${SSH_SOCKS_PORT:-1080}"
 PROFILE_DIR="${SSH_SOCKS_EDGE_PROFILE:-$HOME/.local/share/ssh-socks-edge}"
 EDGE_BIN="${SSH_SOCKS_EDGE_BIN:-/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge}"
 TUNNEL_WAIT_SECONDS="${SSH_SOCKS_TUNNEL_WAIT:-5}"
+SSH_CONFIG="${SSH_SOCKS_SSH_CONFIG:-$HOME/.ssh/config}"
 
 # launchd is what keeps things up across a dropped connection, a crash and a
 # logout. Both agents live in the per-user domain, so none of this needs root.
@@ -47,7 +51,14 @@ TOOL_PATH="/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
 usage() {
   cat <<'EOF'
 Usage:
-  ssh-socks-edge [url ...]   Ensure the SSH SOCKS5 tunnel, then launch the tunneled Edge profile
+  ssh-socks-edge [url ...]   Ensure the SSH SOCKS5 tunnel, then launch the tunneled Edge profile.
+                             With no host saved yet, runs --setup first
+  ssh-socks-edge --setup     Pick the host from ~/.ssh/config, save it, and choose
+                             whether the tunnel reconnects on its own
+  ssh-socks-edge --host [name]
+                             Show or set the saved host. Setting it moves a running
+                             tunnel to the new host
+  ssh-socks-edge --hosts     List the host aliases defined in ~/.ssh/config
   ssh-socks-edge --start     Ensure the SSH tunnel without launching a browser
   ssh-socks-edge --stop      Stop the SSH tunnel, and auto-reconnect with it
   ssh-socks-edge --status    Report tunnel state and the observed exit IP
@@ -63,9 +74,10 @@ Usage:
   ssh-socks-edge --help      Show this message
 
 Environment overrides:
-  SSH_SOCKS_HOST      (required: the ssh host or alias to tunnel through)
+  SSH_SOCKS_HOST          (overrides the host saved by --setup or --host)
   SSH_SOCKS_CONFIG        (default: ~/.config/ssh-socks-edge/config)
-  SSH_SOCKS_PORT    (default: 1080)
+  SSH_SOCKS_SSH_CONFIG    (default: ~/.ssh/config, where --setup looks for hosts)
+  SSH_SOCKS_PORT          (default: 1080)
   SSH_SOCKS_EDGE_PROFILE  (default: ~/.local/share/ssh-socks-edge)
   SSH_SOCKS_EDGE_BIN      (default: /Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge)
   SSH_SOCKS_TUNNEL_WAIT   (default: 5)
@@ -80,10 +92,18 @@ die() {
   exit "${2:-1}"
 }
 
+# Only a person at a terminal can answer the picker. launchd and the menu bar
+# app get an error that says what to run instead of a prompt nobody sees.
 require_host() {
-  if [ -z "$SSH_HOST" ]; then
-    die "no SSH host configured. Set SSH_SOCKS_HOST, or put SSH_SOCKS_HOST=\"\${SSH_SOCKS_HOST:-your-host}\" in $CONFIG_FILE"
+  if [ -n "$SSH_HOST" ]; then
+    return 0
   fi
+  if [ -t 0 ] && [ -t 2 ]; then
+    printf 'No SSH host saved yet.\n' >&2
+    cmd_setup
+    return 0
+  fi
+  die "no SSH host configured. Run 'ssh-socks-edge --setup' in a terminal, or set SSH_SOCKS_HOST"
 }
 
 tunnel_pid() {
@@ -236,6 +256,187 @@ EOF
 
 menubar_running() {
   pgrep -x "$MENUBAR_EXEC" >/dev/null 2>&1
+}
+
+# --- host selection -------------------------------------------------------
+
+lowercase() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+# Prints the concrete Host aliases a config file defines, following Include the
+# way ssh does. Patterns such as '*' or '!corp' match hosts rather than name
+# one, so they cannot be tunnelled to and are left out.
+ssh_config_hosts() {
+  local file="$1" depth="${2:-0}"
+  local line keyword rest token pattern match
+  local -a tokens
+  [ -r "$file" ] || return 0
+  # ssh refuses deeper nesting too, and the cap stops an Include cycle.
+  [ "$depth" -lt 16 ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    # 'Host=foo' and 'Host = foo' are both legal spellings of 'Host foo'.
+    line="${line/=/ }"
+    read -r keyword rest <<<"$line"
+    [ -n "$rest" ] || continue
+    # read -a splits without globbing, so a '*' pattern stays a literal word.
+    read -r -a tokens <<<"$rest"
+    case "$(lowercase "$keyword")" in
+      host)
+        for token in "${tokens[@]}"; do
+          token="${token//\"/}"
+          case "$token" in
+            '' | *'*'* | *'?'* | '!'*) continue ;;
+          esac
+          printf '%s\n' "$token"
+        done
+        ;;
+      include)
+        for pattern in "${tokens[@]}"; do
+          pattern="${pattern//\"/}"
+          # ssh expands a leading ~ itself, so it reaches us as a literal tilde.
+          # shellcheck disable=SC2088
+          case "$pattern" in
+            '~/'*) pattern="$HOME/${pattern#\~/}" ;;
+            /*) ;;
+            *) pattern="$HOME/.ssh/$pattern" ;;
+          esac
+          while IFS= read -r match; do
+            ssh_config_hosts "$match" $((depth + 1))
+          done < <(compgen -G "$pattern" || true)
+        done
+        ;;
+    esac
+  done <"$file"
+}
+
+list_hosts() {
+  ssh_config_hosts "$SSH_CONFIG" | awk '!seen[$0]++'
+}
+
+# The config file is sourced as shell, and ssh reads a leading '-' as an option
+# (-oProxyCommand=... runs a command). Neither may come in through a host name.
+valid_host_name() {
+  case "$1" in
+    '' | -* | *[!A-Za-z0-9._@:%+-]*) return 1 ;;
+  esac
+  return 0
+}
+
+# Rewrites only the host line, so anything else in the config survives. The
+# ${VAR:-default} form keeps a one-off SSH_SOCKS_HOST=... in charge.
+save_host() {
+  local host="$1" tmp
+  mkdir -p "$(dirname "$CONFIG_FILE")"
+  tmp="$(mktemp "${TMPDIR:-/tmp}/ssh-socks-edge-config.XXXXXX")"
+  if [ -f "$CONFIG_FILE" ]; then
+    grep -v '^[[:space:]]*SSH_SOCKS_HOST=' "$CONFIG_FILE" >"$tmp" || true
+  fi
+  # shellcheck disable=SC2016
+  printf 'SSH_SOCKS_HOST="${SSH_SOCKS_HOST:-%s}"\n' "$host" >>"$tmp"
+  cat "$tmp" >"$CONFIG_FILE"
+  rm -f "$tmp"
+}
+
+# A tunnel that is already up keeps forwarding to the old host until it is
+# reopened, and a supervised one has the old host written into its agent.
+apply_host() {
+  local host="$1" previous="$SSH_HOST" pid
+  save_host "$host"
+  SSH_HOST="$host"
+  if [ -n "$ENV_HOST" ] && [ "$ENV_HOST" != "$host" ]; then
+    printf 'ssh-socks-edge: saved %s, but SSH_SOCKS_HOST=%s in your environment still wins\n' \
+      "$host" "$ENV_HOST" >&2
+  fi
+  [ "$previous" != "$host" ] || return 0
+  if agent_enabled "$TUNNEL_LABEL"; then
+    auto_on
+    return 0
+  fi
+  pid="$(tunnel_pid)"
+  if [ -n "$pid" ]; then
+    kill "$pid" 2>/dev/null || true
+    wait_for_free_port || die "could not free 127.0.0.1:$SOCKS_PORT (pid $pid)"
+    ensure_tunnel
+  fi
+}
+
+pick_host() {
+  local -a hosts=()
+  local line i marker choice
+  while IFS= read -r line; do
+    hosts+=("$line")
+  done < <(list_hosts)
+  if [ "${#hosts[@]}" -eq 0 ]; then
+    die "no Host entries found in $SSH_CONFIG. Add one, or run: ssh-socks-edge --host user@example.com"
+  fi
+
+  printf 'Hosts in %s:\n' "$SSH_CONFIG" >&2
+  for i in "${!hosts[@]}"; do
+    marker="  "
+    [ "${hosts[$i]}" != "$SSH_HOST" ] || marker="* "
+    printf '%s%2d) %s\n' "$marker" $((i + 1)) "${hosts[$i]}" >&2
+  done
+
+  while :; do
+    printf 'Tunnel through which host? [1-%d] ' "${#hosts[@]}" >&2
+    read -r choice || die "no host picked"
+    case "$choice" in
+      '' | *[!0-9]*) ;;
+      *)
+        if [ "$choice" -ge 1 ] && [ "$choice" -le "${#hosts[@]}" ]; then
+          printf '%s\n' "${hosts[$((choice - 1))]}"
+          return 0
+        fi
+        ;;
+    esac
+    printf 'Enter a number from the list.\n' >&2
+  done
+}
+
+confirm() {
+  local answer
+  printf '%s [y/N] ' "$1" >&2
+  read -r answer || return 1
+  case "$(lowercase "$answer")" in
+    y | yes) return 0 ;;
+  esac
+  return 1
+}
+
+cmd_setup() {
+  local host
+  host="$(pick_host)" || exit $?
+  valid_host_name "$host" || die "not a usable ssh host name: $host" 2
+  apply_host "$host"
+  printf 'host: %s (saved to %s)\n' "$host" "$CONFIG_FILE"
+
+  if agent_enabled "$TUNNEL_LABEL"; then
+    printf 'auto-reconnect: on\n'
+    return 0
+  fi
+  # The supervised tunnel runs under BatchMode, so this needs a key that never prompts.
+  if confirm "Reopen the tunnel by itself whenever the connection drops, and at login?"; then
+    auto_on
+    printf 'auto-reconnect: on (launchd supervises the tunnel to %s)\n' "$SSH_HOST"
+  else
+    printf "auto-reconnect: off (turn it on later with 'ssh-socks-edge --auto on')\n"
+  fi
+}
+
+cmd_host() {
+  local host="${1:-}"
+  if [ -z "$host" ]; then
+    if [ -n "$SSH_HOST" ]; then
+      printf 'host: %s\n' "$SSH_HOST"
+    else
+      printf "host: none (run 'ssh-socks-edge --setup')\n"
+    fi
+    return 0
+  fi
+  valid_host_name "$host" || die "not a usable ssh host name: $host" 2
+  apply_host "$host"
+  printf 'host: %s\n' "$host"
 }
 
 # --- auto-reconnect -------------------------------------------------------
@@ -499,6 +700,18 @@ main() {
       ;;
     --supervise)
       cmd_supervise
+      return 0
+      ;;
+    --setup)
+      cmd_setup
+      return 0
+      ;;
+    --host)
+      cmd_host "${2:-}"
+      return 0
+      ;;
+    --hosts)
+      list_hosts
       return 0
       ;;
     -*)

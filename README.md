@@ -23,14 +23,30 @@ If `ssh-socks-edge` is not found afterwards, `~/.local/bin` is not on your `PATH
 
     echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && exec zsh
 
-Then name the host you want to tunnel through. Replace `my-remote-host` with your own
-ssh host or `~/.ssh/config` alias:
+Then pick the host you want to tunnel through:
 
-    mkdir -p ~/.config/ssh-socks-edge
-    printf 'SSH_SOCKS_HOST="${SSH_SOCKS_HOST:-my-remote-host}"\n' > ~/.config/ssh-socks-edge/config
+    ssh-socks-edge --setup
 
-That file is yours alone and is never committed. Use the `${VAR:-default}` form so an
-environment variable can still override it for a one-off host:
+It lists every `Host` alias in `~/.ssh/config`, including files pulled in with
+`Include`, and leaves out wildcard patterns such as `Host *`. Type the number of the host
+you want. It then asks whether the tunnel should reopen by itself whenever the
+connection drops. Answer `y` to turn auto-reconnect on (see [Staying up](#staying-up)).
+
+You only do this once per machine. The choice is saved to
+`~/.config/ssh-socks-edge/config`, and every later `ssh-socks-edge` uses that host. A
+first plain `ssh-socks-edge` in a terminal runs the same setup if no host is saved yet.
+
+To switch hosts later, run `--setup` again, or name the host directly. The host does
+not have to be in `~/.ssh/config`:
+
+    ssh-socks-edge --host another-alias
+    ssh-socks-edge --host user@203.0.113.5
+
+Switching moves a running tunnel to the new host. With auto-reconnect on, launchd
+supervises the new host from then on.
+
+The config file is yours alone and is never committed. An environment variable still
+overrides it for a one-off host:
 
     SSH_SOCKS_HOST=another-host ssh-socks-edge
 
@@ -40,7 +56,7 @@ Check it works:
     ssh-socks-edge --ip        # should print the remote host's public IP, not yours
     ssh-socks-edge --stop
 
-To have the tunnel reopen itself whenever it drops, turn auto-reconnect on once:
+If you skipped auto-reconnect during setup, turn it on at any time:
 
     ssh-socks-edge --auto on
 
@@ -65,6 +81,10 @@ and macOS refuses to open it.
 ## Usage
 
     ssh-socks-edge [url ...]   Ensure the tunnel, then launch the tunneled Edge profile
+    ssh-socks-edge --setup     Pick the host from ~/.ssh/config and choose auto-reconnect
+    ssh-socks-edge --host [name]
+                               Show or set the saved host, moving a running tunnel to it
+    ssh-socks-edge --hosts     List the host aliases defined in ~/.ssh/config
     ssh-socks-edge --start     Ensure the tunnel without launching a browser
     ssh-socks-edge --status    Report tunnel state and the observed exit IP
     ssh-socks-edge --state     Report tunnel state as key=value lines, without any network call
@@ -123,7 +143,11 @@ already in the menu bar keeps running until you quit it.
 
 A small menu bar agent wraps the same CLI. It shows tunnel state as its icon, toggles
 the tunnel, opens the tunneled Edge profile, reports the exit IP on request, and owns
-the two switches above.
+the two switches above. Its **Host** submenu lists the aliases from `~/.ssh/config` and
+works like `--host`. Picking one saves it and moves a running tunnel there.
+
+The app cannot run the interactive `--setup`. On a new machine, either run `--setup` once
+in a terminal or pick a host from the submenu.
 
     make install     # build, install to ~/Applications, and keep it running
     make run         # build and launch from build/ without installing
@@ -165,8 +189,9 @@ The port would never start listening, and launchd would retry that forever.
 
 | Variable | Default |
 | --- | --- |
-| `SSH_SOCKS_HOST` | *required* — ssh host or alias to tunnel through |
+| `SSH_SOCKS_HOST` | host saved by `--setup` or `--host`; set it to override for one run |
 | `SSH_SOCKS_CONFIG` | `~/.config/ssh-socks-edge/config` |
+| `SSH_SOCKS_SSH_CONFIG` | `~/.ssh/config` — where `--setup` and `--hosts` look for hosts |
 | `SSH_SOCKS_PORT` | `1080` |
 | `SSH_SOCKS_EDGE_PROFILE` | `~/.local/share/ssh-socks-edge` |
 | `SSH_SOCKS_EDGE_BIN` | `/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge` |
@@ -190,7 +215,7 @@ The port would never start listening, and launchd would retry that forever.
 
 The suite stubs `ssh`, `curl`, `launchctl`, and the Edge binary, so it needs no network,
 never contacts a real host, and never bootstraps a real launchd agent. It also ignores
-your local config, agents and logs.
+your local config, `~/.ssh/config`, agents and logs.
 
 ## License
 
